@@ -1,12 +1,10 @@
 import {
   Injectable,
   Logger,
-  ForbiddenException,
   NotFoundException,
   BadRequestException,
   ConflictException,
 } from '@nestjs/common';
-import { CreateAdminDto } from './dto/create-admin.dto';
 import { ApproveVendorDto } from './dto/approve-vendor.dto';
 import { ApproveStoreDto } from './dto/approve-store.dto';
 import { VendorFilterDto } from './dto/vendor-filter.dto';
@@ -15,7 +13,6 @@ import { PrismaService } from '../../shared/services/prisma.service';
 import { StoreStatus, UserRole } from '../../shared/enums';
 import { CommissionStatus, DriverActivityStatus, OnBoardingStatus, OrderStatus, PaymentStatus, Prisma, Role, SettlementStatus, UserStatus } from '@prisma/client';
 import { AbstractUserRepository } from '../user/repositories/abstract-user.repository';
-import { User } from '../user/entities/user.entity';
 import {
   CreateSubcategoryDto,
   UpdateSubcategoryDto,
