@@ -62,6 +62,8 @@ model User {
   ordersAsDriver        Order[]             @relation("OrderDriver")
   ordersAssignedByAdmin Order[]             @relation("OrderAssignedByAdmin")
   pendingSessionId      String?             @map("pending_session_id")
+  favouritedBy          FavouriteStore[]
+  visits                StoreVisit[]
 
   @@index([email])
   @@index([phoneNumber])
@@ -168,9 +170,47 @@ model Store {
   user             User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   orders           Order[]
   settlements      VendorSettlement[]
+  ////////
+  isFeatured       Boolean            @default(false)
+  averageRating    Float              @default(0)
+  totalReviews     Int                @default(0)
+  totalOrders      Int                @default(0)
+  popularityScore  Float              @default(0) // denormalized, recomputed on a schedule
 
+  favouritedBy FavouriteStore[]
+  visits       StoreVisit[]
+
+  @@index([averageRating])
+  @@index([popularityScore])
+  @@index([isFeatured])
+  // For geo queries — use PostGIS extension, or index lat/lng:
+  @@index([latitude, longitude])
   @@index([userId])
   @@index([categoryId])
+}
+
+model FavouriteStore {
+  id        String   @id @default(uuid())
+  userId    String
+  storeId   String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, storeId])
+  @@index([userId, createdAt])
+}
+
+model StoreVisit {
+  id        String   @id @default(uuid())
+  userId    String
+  storeId   String
+  visitedAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@index([userId, visitedAt(sort: Desc)])
+  @@index([storeId])
 }
 
 model OperatingHour {
@@ -403,7 +443,6 @@ model CartItem {
   @@index([packageId])
 }
 
-
 model Order {
   id                          String             @id @default(uuid())
   orderNumber                 String             @unique
@@ -534,46 +573,46 @@ model StoreDailyCounter {
 }
 
 enum DriverActivityStatus {
-  AVAILABLE         // online, no order
-  NOT_AVAILABLE     // offline / on break
-  WAY_TO_PICKUP     // assigned, en route to store
-  ARRIVED           // at store
-  WAY_TO_DELIVER    // picked up, en route to customer
+  AVAILABLE // online, no order
+  NOT_AVAILABLE // offline / on break
+  WAY_TO_PICKUP // assigned, en route to store
+  ARRIVED // at store
+  WAY_TO_DELIVER // picked up, en route to customer
 }
 
 model DriverProfile {
-  id                  String             @id @default(uuid())
-  userId              String             @unique
+  id                  String               @id @default(uuid())
+  userId              String               @unique
   address             String?
   city                String?
   state               String?
-  country             String?            @default("NG")
+  country             String?              @default("NG")
   postalCode          String?
-  vehicleType         VehicleType        @default(CAR)
+  vehicleType         VehicleType          @default(CAR)
   vehicleTypeConfigId String?
-  vehicleTypeConfig   VehicleTypeConfig? @relation(fields: [vehicleTypeConfigId], references: [id])
+  vehicleTypeConfig   VehicleTypeConfig?   @relation(fields: [vehicleTypeConfigId], references: [id])
   vehicleMake         String?
   vehicleModel        String?
   year                Int?
-  licensePlate        String?            @unique
-  rating              Float?             @default(0)
-  ratingCount         Int?               @default(0)
-  totalDeliveries     Int?               @default(0)
-  status              DriverStatus       @default(OFFLINE)
+  licensePlate        String?              @unique
+  rating              Float?               @default(0)
+  ratingCount         Int?                 @default(0)
+  totalDeliveries     Int?                 @default(0)
+  status              DriverStatus         @default(OFFLINE)
   latitude            Float?
   longitude           Float?
   locationUpdatedAt   DateTime?
-  createdAt           DateTime           @default(now())
-  updatedAt           DateTime           @updatedAt
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
   documents           DriverDocument[]
-  user                User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   bankName            String?
   bankCode            String?
   accountNumber       String?
   accountName         String?
-  driverType          DriverType         @default(CRIDE)
-  activityStatus DriverActivityStatus    @default(NOT_AVAILABLE)
-  
+  driverType          DriverType           @default(CRIDE)
+  activityStatus      DriverActivityStatus @default(NOT_AVAILABLE)
+
   @@index([activityStatus])
   @@index([userId])
   @@index([status])
@@ -1293,28 +1332,26 @@ enum SalaryPeriod {
 }
 
 model Vacancy {
-  id               String         @id @default(uuid())
-  positionTitle    String
-  location         String
-  workplaceType    WorkplaceType
-  status           PostStatus     @default(DRAFT)
-  roleSummary      String
-  jobDescription   String
-  jobRequirement   String
+  id             String        @id @default(uuid())
+  positionTitle  String
+  location       String
+  workplaceType  WorkplaceType
+  status         PostStatus    @default(DRAFT)
+  roleSummary    String
+  jobDescription String
+  jobRequirement String
 
   // Extras from the UI table
-  salaryMin        Float?
-  salaryMax        Float?
-  salaryPeriod     SalaryPeriod
-  deadline         DateTime?
-  
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
+  salaryMin    Float?
+  salaryMax    Float?
+  salaryPeriod SalaryPeriod
+  deadline     DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@index([positionTitle])
   @@index([location])
   @@index([status])
   @@map("vacancies")
 }
-
-

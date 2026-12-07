@@ -2,6 +2,49 @@ import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../shared/services/prisma.service';
 import Helper from '../../shared/utils/helpers';
 import { StoreStatus } from '../../shared/enums';
+import { GetHomeFeedDto } from './dto/get-home-feed.dto';
+import { Prisma } from '@prisma/client';
+import { NearbyStoresDto, StoreListDto } from './dto/store-discovery.dto';
+
+
+// export interface HomeFeedResponse {
+//   success: true;
+//   data: {
+//     nearby:         StoreCard[];
+//     food:           FoodCard[];        // "Featured Food"
+//     popular:        StoreCard[];
+//     recentlyVisited: StoreCard[];
+//     favourites:     StoreCard[];
+//     moreForYou:     StoreCard[];
+//   };
+//   meta: {
+//     locationProvided: boolean;
+//     personalised: boolean;
+//     generatedAt: string;
+//     errors?: string[];                 // per-section soft-failures
+//   };
+// }
+
+/** Shared compact card projection for store carousels */
+const STORE_CARD_SELECT = {
+  id: true,
+  storeName: true,
+  storeLogo: true,
+  storeAddress: true,
+  averageRating: true,
+  totalReviews: true,
+  deliveryFee: true,
+  preparationTime: true,
+  latitude: true,
+  longitude: true,
+  category: { select: { id: true, name: true } },
+  metadata: true,                 // badges like "Popular"
+} satisfies Prisma.StoreSelect;
+
+const STORE_LIST_SELECT = STORE_CARD_SELECT;
+
+
+
 
 @Injectable()
 export class StoreDiscoveryService {
@@ -1350,5 +1393,376 @@ export class StoreDiscoveryService {
     return product;
   }
 
+  ////////////NEW////////////////
+  /* ================================================================ */
+  /* MAIN AGGREGATOR                                                  */
+  /* ================================================================ */
+  async getHomeFeed(userId: string, dto: GetHomeFeedDto) {
+    const limit = dto.sectionLimit ?? 6;
+    const errors: string[] = [];
+
+    // Fire ALL section queries in parallel. Any section that throws
+    // is caught individually so one failure doesn't break the screen.
+    const safe = async <T>(name: string, fn: () => Promise<T>, fallback: T) => {
+      try {
+        return await fn();
+      } catch (e) {
+        this.logger.error(`[home-feed] ${name} failed`, e);
+        errors.push(name);
+        return fallback;
+      }
+    };
+
+    const [nearby, featured, popular, recentlyVisited, favourites, moreForYou] =
+      await Promise.all([
+        dto.latitude != null && dto.longitude != null
+          ? safe('nearby', () =>
+              this.getNearbyStoresWithGIS(userId, {
+                latitude: dto.latitude!,
+                longitude: dto.longitude!,
+                radiusKm: 15,
+                page: 1,
+                limit,
+              }).then(r => r.data),
+            [])
+          : Promise.resolve([]),
+
+        safe('featured', () => this.getFeaturedFood(limit), []),
+        safe('popular', () =>
+          this.getPopularStores({ page: 1, limit }).then(r => r.data), []),
+        safe('recentlyVisited', () =>
+          this.getRecentlyVisitedStores(userId, { page: 1, limit }).then(r => r.data), []),
+        safe('favourites', () =>
+          this.getFavouriteStores(userId, { page: 1, limit }).then(r => r.data), []),
+        safe('moreForYou', () =>
+          this.getMoreForYou(userId, { page: 1, limit }).then(r => r.data), []),
+      ]);
+
+    return {
+      success: true,
+      data: { nearby, featured, popular, recentlyVisited, favourites, moreForYou },
+      meta: {
+        locationProvided: dto.latitude != null && dto.longitude != null,
+        personalised: moreForYou.length > 0,
+        generatedAt: new Date().toISOString(),
+        ...(errors.length ? { errors } : {}),
+      },
+    };
+  }
+
+  /* ================================================================ */
+  /* NEW SECTION: "FEATURED FOOD" (popular dishes, not stores)        */
+  /* ================================================================ */
+  private async getFeaturedFood(limit: number) {
+    const products = await this.prisma.product.findMany({
+      where: {
+        productStatus: 'ACTIVE',
+        stockStatus: { in: ['IN_STOCK', 'LOW_STOCK'] },
+        store: { status: StoreStatus.ACTIVE },
+      },
+      take: limit,
+      orderBy: [
+        { store: { popularityScore: 'desc' } },
+        { createdAt: 'desc' },
+      ],
+      //select: FOOD_CARD_SELECT,
+      include: {
+        productImages: {
+          where: { isPrimary: true },
+          take: 1,
+          select: { imageUrl: true },
+        },
+        store: { select: { id: true, storeName: true, storeLogo: true } },
+      },
+    });
+
+    return products.map((p) => ({
+      id: p.id,
+      name: p.productName,
+      price: p.basePrice,
+      image: p.productImages[0]?.imageUrl ?? null,
+      store: p.store,
+    }));
+  }
+
+  
+  /* ------------------------------------------------------------------ */
+  /* 1. NEAREST TO YOU                                                   */
+  /* ------------------------------------------------------------------ */
+  async getNearbyStoresWithGIS(userId: string, dto: NearbyStoresDto) {
+    const { latitude, longitude, radiusKm = 10, page = 1, limit = 10 } = dto;
+    const skip = (page - 1) * limit;
+
+    // Haversine in SQL — fine for <50k rows. For scale, use PostGIS ST_DWithin.
+    const stores = await this.prisma.$queryRaw<
+      Array<{ id: string; distance_km: number }>
+    >(Prisma.sql`
+      SELECT id,
+        (6371 * ACOS(
+          LEAST(1.0,
+            COS(RADIANS(${latitude})) * COS(RADIANS(latitude)) *
+            COS(RADIANS(longitude) - RADIANS(${longitude})) +
+            SIN(RADIANS(${latitude})) * SIN(RADIANS(latitude))
+          )
+        )) AS distance_km
+      FROM "Store"
+      WHERE status = 'ACTIVE'
+        AND latitude IS NOT NULL
+        AND longitude IS NOT NULL
+        AND (6371 * ACOS(
+          LEAST(1.0,
+            COS(RADIANS(${latitude})) * COS(RADIANS(latitude)) *
+            COS(RADIANS(longitude) - RADIANS(${longitude})) +
+            SIN(RADIANS(${latitude})) * SIN(RADIANS(latitude))
+          )
+        )) <= ${radiusKm}
+      ORDER BY distance_km ASC
+      LIMIT ${limit} OFFSET ${skip};
+    `);
+
+    if (!stores.length) {
+      return { success: true, data: [], meta: { total: 0, page, limit, totalPages: 0 } };
+    }
+
+    const distanceMap = new Map(stores.map((s) => [s.id, s.distance_km]));
+    const ids = stores.map((s) => s.id);
+
+    const full = await this.prisma.store.findMany({
+      where: { id: { in: ids } },
+      select: STORE_LIST_SELECT,
+    });
+
+    // preserve distance sort order
+    const ordered = ids
+      .map((id) => {
+        const s = full.find((f) => f.id === id);
+        return s ? { ...s, distanceKm: Number(distanceMap.get(id)!.toFixed(2)) } : null;
+      })
+      .filter(Boolean);
+
+    return {
+      success: true,
+      data: ordered,
+      meta: { page, limit, radiusKm },
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 2. POPULAR STORES                                                   */
+  /* ------------------------------------------------------------------ */
+  async getPopularStores(dto: StoreListDto) {
+    const { page = 1, limit = 10 } = dto;
+    const skip = (page - 1) * limit;
+
+    const where: Prisma.StoreWhereInput = { status: StoreStatus.ACTIVE };
+
+    const [stores, total] = await Promise.all([
+      this.prisma.store.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [
+          { popularityScore: 'desc' },
+          { totalOrders: 'desc' },
+          { averageRating: 'desc' },
+        ],
+        select: STORE_LIST_SELECT,
+      }),
+      this.prisma.store.count({ where }),
+    ]);
+
+    return {
+      success: true,
+      data: stores,
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 3. RECENTLY VISITED                                                 */
+  /* ------------------------------------------------------------------ */
+  async getRecentlyVisitedStores(userId: string, dto: StoreListDto) {
+    const { page = 1, limit = 10 } = dto;
+    const skip = (page - 1) * limit;
+
+    // Group by storeId, take latest visit per store
+    const visits = await this.prisma.storeVisit.groupBy({
+      by: ['storeId'],
+      where: { userId },
+      _max: { visitedAt: true },
+      orderBy: { _max: { visitedAt: 'desc' } },
+      skip,
+      take: limit,
+    });
+
+    const ids = visits.map((v) => v.storeId);
+    if (!ids.length) {
+      return { success: true, data: [], meta: { page, limit } };
+    }
+
+    const stores = await this.prisma.store.findMany({
+      where: { id: { in: ids }, status: StoreStatus.ACTIVE },
+      select: STORE_LIST_SELECT,
+    });
+
+    const lastVisit = new Map(visits.map((v) => [v.storeId, v._max.visitedAt]));
+    const data = ids
+      .map((id) => {
+        const s = stores.find((st) => st.id === id);
+        return s ? { ...s, lastVisitedAt: lastVisit.get(id) } : null;
+      })
+      .filter(Boolean);
+
+    return { success: true, data, meta: { page, limit } };
+  }
+
+  /** Call from wherever you track a store click/profile view */
+  async recordVisit(userId: string, storeId: string) {
+    const store = await this.prisma.store.findUnique({
+      where: { id: storeId },
+      select: { id: true },
+    });
+    if (!store) throw new NotFoundException('Store not found');
+
+    await this.prisma.storeVisit.create({ data: { userId, storeId } });
+    return { success: true };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 4. FAVOURITE STORES                                                 */
+  /* ------------------------------------------------------------------ */
+  async getFavouriteStores(userId: string, dto: StoreListDto) {
+    const { page = 1, limit = 10 } = dto;
+    const skip = (page - 1) * limit;
+
+    const [favourites, total] = await Promise.all([
+      this.prisma.favouriteStore.findMany({
+        where: { userId, store: { status: StoreStatus.ACTIVE } },
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+        select: {
+          createdAt: true,
+          store: { select: STORE_LIST_SELECT },
+        },
+      }),
+      this.prisma.favouriteStore.count({
+        where: { userId, store: { status: StoreStatus.ACTIVE } },
+      }),
+    ]);
+
+    const data = favourites.map((f) => ({
+      ...f.store,
+      favouritedAt: f.createdAt,
+    }));
+
+    return {
+      success: true,
+      data,
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    };
+  }
+
+  async toggleFavourite(userId: string, storeId: string) {
+    const store = await this.prisma.store.findUnique({
+      where: { id: storeId },
+      select: { id: true },
+    });
+    if (!store) throw new NotFoundException('Store not found');
+
+    const existing = await this.prisma.favouriteStore.findUnique({
+      where: { userId_storeId: { userId, storeId } },
+    });
+
+    if (existing) {
+      await this.prisma.favouriteStore.delete({
+        where: { userId_storeId: { userId, storeId } },
+      });
+      return { success: true, favourited: false };
+    }
+
+    await this.prisma.favouriteStore.create({ data: { userId, storeId } });
+    return { success: true, favourited: true };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 5. MORE FOR YOU (personalised)                                      */
+  /* ------------------------------------------------------------------ */
+  async getMoreForYou(userId: string, dto: StoreListDto) {
+    const { page = 1, limit = 10 } = dto;
+    const skip = (page - 1) * limit;
+
+    // Gather signal: categories from past orders + favourites
+    const [orderCategories, favIds] = await Promise.all([
+      this.prisma.order.findMany({
+        where: { userId },
+        take: 200,
+        orderBy: { createdAt: 'desc' },
+        select: { store: { select: { categoryId: true } } },
+      }),
+      this.prisma.favouriteStore.findMany({
+        where: { userId },
+        select: { storeId: true },
+      }),
+    ]);
+
+    const categoryCounts = orderCategories.reduce<Record<string, number>>(
+      (acc, o) => {
+        const cat = o.store?.categoryId;
+        if (cat) acc[cat] = (acc[cat] ?? 0) + 1;
+        return acc;
+      },
+      {},
+    );
+    const topCategories = Object.entries(categoryCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([id]) => id);
+
+    const excludeIds = favIds.map((f) => f.storeId);
+
+    // Prefer top categories; fall back to popular if no history
+    const where: Prisma.StoreWhereInput = {
+      status: StoreStatus.ACTIVE,
+      id: excludeIds.length ? { notIn: excludeIds } : undefined,
+      ...(topCategories.length ? { categoryId: { in: topCategories } } : {}),
+    };
+
+    let stores = await this.prisma.store.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: [
+        { popularityScore: 'desc' },
+        { averageRating: 'desc' },
+        { totalOrders: 'desc' },
+      ],
+      select: STORE_LIST_SELECT,
+    });
+
+    // Cold start / thin results → backfill with popular
+    if (stores.length < limit) {
+      const fill = await this.prisma.store.findMany({
+        where: {
+          status: StoreStatus.ACTIVE,
+          id: { notIn: [...excludeIds, ...stores.map((s) => s.id)] },
+        },
+        take: limit - stores.length,
+        orderBy: [{ popularityScore: 'desc' }, { averageRating: 'desc' }],
+        select: STORE_LIST_SELECT,
+      });
+      stores = [...stores, ...fill];
+    }
+
+    return {
+      success: true,
+      data: stores,
+      meta: {
+        page,
+        limit,
+        personalised: topCategories.length > 0,
+      },
+    };
+  }
 
 }

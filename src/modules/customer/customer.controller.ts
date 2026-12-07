@@ -38,6 +38,7 @@ import { RolesGuard } from '../../common/guards/role.guard';
 import { Public } from '../../common/decorators/public.decorator';
 import { OrderStatus, PaymentStatus } from '@prisma/client';
 import { GetUserOrdersDto } from './dto/get-user-orders.dto';
+import { GetHomeFeedDto } from './dto/get-home-feed.dto';
 
 @ApiTags('Customer')
 @Controller('customer')
@@ -311,6 +312,15 @@ async getUserOrders(
   async verifyPayment(@Param('reference') reference: string) {
     return this.monnifyService.verifyPaymentAndUpdate(reference);
   }
+
+
+    ////HOME FEED///
+  @Public()
+  @Get('home-feed')
+  @ApiOperation({ summary: 'Get home feed data for customer' })
+  async getHomeFeed(@Request() req, @Query() dto: GetHomeFeedDto) {
+    return this.storeDiscoveryService.getHomeFeed(req.user?.id, dto);
+  }
 }
 
 type PaginatedStoreResponse = {
@@ -321,4 +331,8 @@ type PaginatedStoreResponse = {
     limit: number;
     totalPages: number;
   };
+
+
+
+
 };
